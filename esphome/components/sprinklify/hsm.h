@@ -40,7 +40,7 @@ using StateHandler = std::function<StateResult(HSMEventType)>;
 class HSM {
  public:
   explicit HSM(HSMStateType root_state)
-      : root_state_(root_state), initialized_(false), transition_pending_(false), queue_head_(0), queue_tail_(0) {}
+      : queue_head_(0), queue_tail_(0), root_state_(root_state), transition_pending_(false), initialized_(false) {}
 
   // --- Public API — declarations; bodies in hsm.cpp ---
 

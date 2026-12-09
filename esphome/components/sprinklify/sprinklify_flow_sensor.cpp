@@ -6,7 +6,8 @@
 namespace esphome {
 namespace sprinklify {
 
-static const char *const TAG = "sprinklify.flow";
+ESPHOME_LOG_TAG(TAG, "sprinklify.flow");
+
 static constexpr uint32_t PUBLISH_INTERVAL_MS = 1000;
 
 void SprinklifyFlowSensor::setup() {

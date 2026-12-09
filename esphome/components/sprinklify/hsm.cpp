@@ -4,7 +4,7 @@
 namespace esphome {
 namespace sprinklify {
 
-static const char *const TAG = "sprinklify.hsm";
+ESPHOME_LOG_TAG(TAG, "sprinklify.hsm");
 
 // ---------------------------------------------------------------------------
 // Registration

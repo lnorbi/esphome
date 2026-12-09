@@ -7,7 +7,7 @@
 namespace esphome {
 namespace sprinklify {
 
-static const char *const TAG = "sprinklify.pressure";
+ESPHOME_LOG_TAG(TAG, "sprinklify.pressure");
 
 // ---------------------------------------------------------------------------
 // Wiring
@@ -61,9 +61,11 @@ void SprinklifyPressureSensor::dump_config() {
   ESP_LOGCONFIG(TAG, "  Slope window:      %u samples", this->slope_window_size_);
   ESP_LOGCONFIG(TAG, "  Stable threshold:  %.3f bar/s", this->stable_threshold_);
   ESP_LOGCONFIG(TAG, "  Dir. hysteresis:   %.3f bar/s", this->direction_hysteresis_);
-  ESP_LOGCONFIG(TAG, "  Slope sensor:     %s", this->slope_sensor_ != nullptr ? "yes" : "no");
+  ESP_LOGCONFIG(TAG, "  Slope sensor:     %s",
+                this->slope_sensor_ != nullptr ? LOG_STR_LITERAL("yes") : LOG_STR_LITERAL("no"));
 #ifdef USE_TEXT_SENSOR
-  ESP_LOGCONFIG(TAG, "  Direction sensor: %s", this->direction_sensor_ != nullptr ? "yes" : "no");
+  ESP_LOGCONFIG(TAG, "  Direction sensor: %s",
+                this->direction_sensor_ != nullptr ? LOG_STR_LITERAL("yes") : LOG_STR_LITERAL("no"));
 #endif
 }
 

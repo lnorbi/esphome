@@ -3,7 +3,7 @@
 namespace esphome {
 namespace sprinklify {
 
-static const char *const TAG = "sprinklify";
+ESPHOME_LOG_TAG(TAG, "sprinklify");
 
 constexpr uint32_t SCHEDULER_TICK_INTERVAL_MS = 1000;
 constexpr uint32_t UNBLOCK_CYCLE_LEN_MS = 10 * 1000;  // 10 seconds
@@ -25,20 +25,20 @@ enum : uint32_t {
 // Helper macro to register a state with the HSM
 #define HSM_REGISTER_STATE(state, handler_func, ...) \
   this->hsm_.register_state( \
-      state, [this](HSMEventType evt) -> StateResult { return this->state_##handler_func##_handler_(evt); }, \
-      ##__VA_ARGS__)
+      state, \
+      [this](HSMEventType evt) -> StateResult { return this->state_##handler_func##_handler_(evt); }, ##__VA_ARGS__)
 
 void SprinklifyController::dump_config() {
   ESP_LOGCONFIG(TAG, "Sprinklify Controller:");
   if (this->pressure_sensor_ != nullptr) {
-    ESP_LOGCONFIG(TAG, "  Pressure sensor: %s", this->pressure_sensor_->get_name().c_str());
+    ESP_LOGCONFIG(TAG, "  Pressure sensor: %s", LOG_STR_ARG(this->pressure_sensor_->get_log_name()));
   }
   if (this->flow_sensor_ != nullptr) {
-    ESP_LOGCONFIG(TAG, "  Flow sensor: %s", this->flow_sensor_->get_name().c_str());
+    ESP_LOGCONFIG(TAG, "  Flow sensor: %s", LOG_STR_ARG(this->flow_sensor_->get_log_name()));
   }
 #ifdef USE_SWITCH
   if (this->auto_mode_switch_ != nullptr) {
-    ESP_LOGCONFIG(TAG, "  Auto mode switch: %s", this->auto_mode_switch_->get_name().c_str());
+    ESP_LOGCONFIG(TAG, "  Auto mode switch: %s", LOG_STR_ARG(this->auto_mode_switch_->get_log_name()));
   }
 #endif
 
@@ -46,7 +46,7 @@ void SprinklifyController::dump_config() {
   for (size_t i = 0; i < static_cast<size_t>(BinarySensorType::BINARY_SENSOR_TYPE_COUNT); ++i) {
     if (this->binary_sensors_[i] != nullptr) {
       ESP_LOGCONFIG(TAG, "  Binary sensor %u: %s", static_cast<unsigned>(i),
-                    this->binary_sensors_[i]->get_name().c_str());
+                    LOG_STR_ARG(this->binary_sensors_[i]->get_log_name()));
     }
   }
 #endif
@@ -77,7 +77,7 @@ void SprinklifyController::setup() {
     } else {
       ESP_LOGI(TAG, "Pump %u: loaded — runtime=%" PRIu32 "s  volume=%.1fL  fault latched=%s", i,
                pump->persistent.total_runtime_s, pump->persistent.total_volume_l,
-               pump->persistent.fault_latched ? "YES" : "no");
+               pump->persistent.fault_latched ? LOG_STR_LITERAL("YES") : LOG_STR_LITERAL("no"));
     }
 
     // Restore latched fault state from persistent data
@@ -136,7 +136,7 @@ void SprinklifyController::setup() {
 #endif
       }
     } else {
-      ESP_LOGE(TAG, "System not ready for start after %u ms. Check sensors.", STARTUP_DELAY_MS);
+      ESP_LOGE(TAG, "System not ready for start after %lu ms. Check sensors.", STARTUP_DELAY_MS);
     }
   });
   ESP_LOGD(TAG, "Controller initialized. Waiting for HSM start.");
@@ -756,6 +756,8 @@ void SprinklifyController::on_pressure_direction_changed(PressureDirection dir) 
     case PressureDirection::PRESSURE_FALLING:
       this->hsm_.post_event(EVT_PRESSURE_FALLING);
       break;
+    case PressureDirection::UNKNOWN:
+      break;
   }
 }
 
@@ -779,7 +781,7 @@ void SprinklifyController::on_auto_mode_changed(bool val) {
   if (!this->hsm_.is_ready()) {
     return;
   }
-  ESP_LOGI(TAG, "Mode change triggered to %s mode.", val ? "AUTO" : "MANUAL");
+  ESP_LOGI(TAG, "Mode change triggered to %s mode.", val ? LOG_STR_LITERAL("AUTO") : LOG_STR_LITERAL("MANUAL"));
   this->hsm_.post_event(val ? EVT_MODE_CHANGE_AUTO : EVT_MODE_CHANGE_MANUAL);
 }
 
@@ -787,7 +789,7 @@ void SprinklifyController::on_winter_mode_changed(bool val) {
   if (!this->hsm_.is_ready()) {
     return;
   }
-  ESP_LOGI(TAG, "Winted mode change triggered to %s mode.", val ? "AUTO" : "MANUAL");
+  ESP_LOGI(TAG, "Winter mode change triggered to %s mode.", val ? LOG_STR_LITERAL("ON") : LOG_STR_LITERAL("OFF"));
   this->hsm_.post_event(val ? EVT_WINTER_MODE_ACTIVE : EVT_WINTER_MODE_INACTIVE);
 }
 
@@ -864,7 +866,8 @@ void SprinklifyController::on_master_trigger_changed(bool active) {
 
   // Manual mode: master trigger is disabled — only HA controls work.
   if (!this->is_auto_mode_()) {
-    ESP_LOGD(TAG, "Master trigger %s — ignored (manual mode)", active ? "active" : "inactive");
+    ESP_LOGD(TAG, "Master trigger %s — ignored (manual mode)",
+             active ? LOG_STR_LITERAL("active") : LOG_STR_LITERAL("inactive"));
     return;
   }
 

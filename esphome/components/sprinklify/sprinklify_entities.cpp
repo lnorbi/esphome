@@ -4,7 +4,7 @@
 namespace esphome {
 namespace sprinklify {
 
-static const char *const TAG = "sprinklify.entities";
+ESPHOME_LOG_TAG(TAG, "sprinklify.entities");
 
 // --- PumpResetButton ---
 
