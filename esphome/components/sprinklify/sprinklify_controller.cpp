@@ -1,5 +1,9 @@
 #include "sprinklify_controller.h"
 
+#ifdef USE_WIFI
+#include "esphome/components/wifi/wifi_component.h"
+#endif
+
 namespace esphome {
 namespace sprinklify {
 
@@ -8,7 +12,9 @@ ESPHOME_LOG_TAG(TAG, "sprinklify");
 constexpr uint32_t SCHEDULER_TICK_INTERVAL_MS = 1000;
 constexpr uint32_t UNBLOCK_CYCLE_LEN_MS = 10 * 1000;  // 10 seconds
 constexpr uint32_t LED_TICK_INTERVAL_MS = 100;
-constexpr uint32_t STARTUP_DELAY_MS = 3000;
+constexpr uint32_t START_RETRY_INTERVAL_MS = 3000;
+constexpr uint32_t WIFI_REBOOT_ARM_DELAY_MS = 30 * 1000;  // skips the short idle moments between pump runs
+constexpr uint32_t SECONDS_PER_DAY = 24 * 60 * 60;
 
 // Interval/timeout IDs (uint32_t to avoid string comparison)
 enum : uint32_t {
@@ -19,7 +25,8 @@ enum : uint32_t {
   INTERLOCK_TIMEOUT_ID,
   PUMP_MAX_RUNTIME_TIMEOUT_ID,
   UNBLOCK_TIMEOUT_ID,
-  START_TIMEOUT_ID,
+  START_RETRY_INTERVAL_ID,
+  WIFI_REBOOT_ARM_TIMEOUT_ID,
 };
 
 // Helper macro to register a state with the HSM
@@ -30,6 +37,9 @@ enum : uint32_t {
 
 void SprinklifyController::dump_config() {
   ESP_LOGCONFIG(TAG, "Sprinklify Controller:");
+  if (this->wifi_reboot_timeout_ms_ != 0) {
+    ESP_LOGCONFIG(TAG, "  WiFi reboot timeout: %" PRIu32 " s", this->wifi_reboot_timeout_ms_ / 1000);
+  }
   if (this->pressure_sensor_ != nullptr) {
     ESP_LOGCONFIG(TAG, "  Pressure sensor: %s", LOG_STR_ARG(this->pressure_sensor_->get_log_name()));
   }
@@ -65,7 +75,7 @@ void SprinklifyController::setup() {
   this->unblock_scheduled_event_ =
       this->scheduler_.add_daily_event(this->unblock_hour_, this->unblock_minute_, this->unblock_second_, [this]() {
         ESP_LOGI(TAG, "Unblock schedule triggered");
-        this->hsm_.post_event(EVT_UNBLOCK_SCHEDULE);
+        this->unblock_pending_ = true;
       });
 
   // Configure pumps and load their persistent data
@@ -104,6 +114,7 @@ void SprinklifyController::setup() {
   HSM_REGISTER_STATE(       ControllerStates::AUTO_PUMPING_WAITING_FOR_FLOW, auto_pumping_waiting_for_flow, ControllerStates::AUTO_PUMPING);
   HSM_REGISTER_STATE(       ControllerStates::AUTO_PUMPING_RUNNING, auto_pumping_running, ControllerStates::AUTO_PUMPING);
   HSM_REGISTER_STATE(     ControllerStates::AUTO_FAULT, auto_fault, ControllerStates::AUTO_MODE);
+  HSM_REGISTER_STATE(     ControllerStates::AUTO_WINTER, auto_winter, ControllerStates::AUTO_MODE);
   HSM_REGISTER_STATE(   ControllerStates::MANUAL_MODE, manual_mode, ControllerStates::OPERATIONAL);
   HSM_REGISTER_STATE(     ControllerStates::MANUAL_IDLE, manual_idle, ControllerStates::MANUAL_MODE);
   HSM_REGISTER_STATE(     ControllerStates::MANUAL_RUNNING, manual_running, ControllerStates::MANUAL_MODE);
@@ -114,31 +125,12 @@ void SprinklifyController::setup() {
 
   // Check for successful HSM setup
   if (!this->hsm_.is_registered()) {
-    ESP_LOGE(TAG, "HSM state registration errors. Controller can't start.");
+    this->mark_failed(LOG_STR("HSM state registration failed"));
     return;
   }
 
-  // We don't start HSM until pressure sensor has a valid reading. Setup start timeout.
-  this->set_timeout(START_TIMEOUT_ID, STARTUP_DELAY_MS, [this]() {
-    if (this->is_ready_for_start_()) {
-      if (!this->hsm_.start()) {
-        ESP_LOGE(TAG, "HSM not initialized properly. Controller can't start.");
-      } else {
-        ESP_LOGI(TAG, "Controller State Machine started.");
-        // Re-evaluate master trigger — its initial state callback fired before
-        // the HSM was ready and was silently dropped. If it is active right now,
-        // we need to act on it.
-#ifdef USE_BINARY_SENSOR
-        if (this->master_trigger_ != nullptr && this->master_trigger_->has_state() && this->master_trigger_->state) {
-          ESP_LOGI(TAG, "Master trigger was active at boot — posting deferred event");
-          this->on_master_trigger_changed(true);
-        }
-#endif
-      }
-    } else {
-      ESP_LOGE(TAG, "System not ready for start after %lu ms. Check sensors.", STARTUP_DELAY_MS);
-    }
-  });
+  // The HSM needs valid sensor readings, so keep trying until they arrive.
+  this->set_interval(START_RETRY_INTERVAL_ID, START_RETRY_INTERVAL_MS, [this]() { this->try_start_(); });
   ESP_LOGD(TAG, "Controller initialized. Waiting for HSM start.");
 }
 
@@ -165,7 +157,10 @@ void SprinklifyController::on_safe_shutdown() {
 }
 
 /// @brief Main loop function for the controller. Processes HSM events.
-void SprinklifyController::loop() { this->hsm_.process(); }
+void SprinklifyController::loop() {
+  this->hsm_.process();
+  this->update_wifi_reboot_();
+}
 
 // ---------------------------------------------------------------------------
 // Hierarchical State Machine (HSM) state handlers
@@ -228,13 +223,19 @@ HSM_STATE_HANDLER(operational) {
       if (time.is_valid()) {
         this->scheduler_.process_events(time);
         this->now_ = time.timestamp;
+      } else {
+        this->check_unblock_without_clock_(time.timestamp);
+      }
+      // Stays pending until the routine starts, as INTERLOCK_WAIT drops the event
+      if (this->unblock_pending_ && this->active_pump_idx_ == NO_PUMP) {
+        this->hsm_.post_event(EVT_UNBLOCK_SCHEDULE);
       }
       res = RET_HANDLED;
       break;
     }
     case EVT_UNBLOCK_SCHEDULE:
-      // Event triggered by the daily scheduled event for pump unblock
-      res = HSM_TRAN(ControllerStates::UNBLOCK_ROUTINE);
+      // Posted by the scheduler tick. A pump may have started since then; the tick retries once it has stopped.
+      res = this->active_pump_idx_ != NO_PUMP ? RET_HANDLED : HSM_TRAN(ControllerStates::UNBLOCK_ROUTINE);
       break;
     // case EVT_PRESS_MAX:
     //   res = HSM_TRAN(ControllerStates::OPERATIONAL);
@@ -634,6 +635,7 @@ HSM_STATE_HANDLER(unblock_routine) {
   switch (evt) {
     case EVT_ENTRY:
       ESP_LOGD(TAG, "Starting unblock routine");
+      this->unblock_pending_ = false;
       this->active_pump_idx_ = 0;  // Start unblock cycle with the first pump
       this->publish_controller_state_();
       res = RET_HANDLED;
@@ -903,6 +905,80 @@ void SprinklifyController::led_tick_callback_() {
 // ---------------------------------------------------------------------------
 // Other helpers
 // ---------------------------------------------------------------------------
+
+void SprinklifyController::try_start_() {
+  if (!this->is_ready_for_start_()) {
+    this->status_set_warning(LOG_STR("waiting for pressure and flow readings"));
+    return;
+  }
+  this->cancel_interval(START_RETRY_INTERVAL_ID);
+  this->status_clear_warning();
+  if (!this->hsm_.start()) {
+    ESP_LOGE(TAG, "HSM not initialized properly. Controller can't start.");
+    return;
+  }
+  ESP_LOGI(TAG, "Controller State Machine started.");
+  // Re-evaluate master trigger — its initial state callback fired before
+  // the HSM was ready and was silently dropped. If it is active right now,
+  // we need to act on it.
+#ifdef USE_BINARY_SENSOR
+  if (this->master_trigger_ != nullptr && this->master_trigger_->has_state() && this->master_trigger_->state) {
+    ESP_LOGI(TAG, "Master trigger was active at boot — posting deferred event");
+    this->on_master_trigger_changed(true);
+  }
+#endif
+}
+
+void SprinklifyController::check_unblock_without_clock_(time_t timestamp) {
+  const int32_t day = timestamp / SECONDS_PER_DAY;
+  if (this->unblock_day_ < 0) {
+    this->unblock_day_ = day;
+    return;
+  }
+  if (day == this->unblock_day_)
+    return;
+  this->unblock_day_ = day;
+  ESP_LOGI(TAG, "Clock not set, requesting the daily unblock based on time since power-on");
+  this->unblock_pending_ = true;
+}
+
+bool SprinklifyController::is_safe_to_reboot_() const {
+  if (this->active_pump_idx_ != NO_PUMP)
+    return false;
+  switch (this->hsm_.current_state()) {
+    case ControllerStates::AUTO_IDLE:
+    case ControllerStates::AUTO_FAULT:
+    case ControllerStates::AUTO_WINTER:
+    case ControllerStates::MANUAL_IDLE:
+      break;
+    default:
+      return false;
+  }
+  // Only latched faults are restored at boot; a reboot would clear any other fault
+  for (const auto &pump : this->pumps_) {
+    if (pump.faulted && !pump.persistent.fault_latched)
+      return false;
+  }
+  return true;
+}
+
+void SprinklifyController::update_wifi_reboot_() {
+#ifdef USE_WIFI
+  if (this->wifi_reboot_timeout_ms_ == 0)
+    return;
+  const bool safe = this->is_safe_to_reboot_();
+  if (safe == this->reboot_safe_)
+    return;
+  this->reboot_safe_ = safe;
+  if (safe) {
+    this->set_timeout(WIFI_REBOOT_ARM_TIMEOUT_ID, WIFI_REBOOT_ARM_DELAY_MS,
+                      [this]() { wifi::global_wifi_component->set_reboot_timeout(this->wifi_reboot_timeout_ms_); });
+  } else {
+    this->cancel_timeout(WIFI_REBOOT_ARM_TIMEOUT_ID);
+    wifi::global_wifi_component->set_reboot_timeout(0);
+  }
+#endif
+}
 
 /// @brief Finds the first available pump in the system.
 /// @return Index of pump, or NO_PUMP (-1) if no available pump found.

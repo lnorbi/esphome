@@ -13,20 +13,22 @@ from esphome.components import (
 from esphome.components.pulse_meter.sensor import PulseMeterSensor
 import esphome.config_validation as cv
 from esphome.const import (
+    CONF_API,
     CONF_HOUR,
     CONF_ID,
-    CONF_INITIAL_VALUE,
     CONF_LED,
     CONF_MAX_VALUE,
     CONF_MIN_VALUE,
     CONF_MINUTE,
     CONF_NAME,
+    CONF_REBOOT_TIMEOUT,
     CONF_RESTORE_MODE,
     CONF_RESTORE_VALUE,
     CONF_SECOND,
     CONF_STEP,
     CONF_TIME_ID,
     CONF_UNIT_OF_MEASUREMENT,
+    CONF_WIFI,
     DEVICE_CLASS_DURATION,
     DEVICE_CLASS_PRESSURE,
     DEVICE_CLASS_SWITCH,
@@ -41,8 +43,11 @@ from esphome.const import (
     UNIT_LITRE,
     UNIT_MINUTE,
 )
+import esphome.final_validate as fv
+from esphome.types import ConfigType
 
 AUTO_LOAD = ["number", "button", "text_sensor"]
+DOMAIN = "sprinklify"
 
 # Pressure sensor sub-schema
 CONF_PRESSURE_INPUT = "pressure_input"
@@ -70,7 +75,6 @@ CONF_STATE_TEXT_SENSOR = "state_text_sensor"
 CONF_PRESSURE_SENSOR = "pressure_sensor"
 CONF_FLOW_SENSOR = "flow_sensor"
 CONF_ENABLE_SWITCH = "enable_switch"
-CONF_EMPTY_PRESSURE = "empty_pressure"
 CONF_PUMP_START_PRESSURE = "pump_start_pressure"
 CONF_MAX_PRESSURE = "max_pressure"
 CONF_PULSES_PER_LITER = "pulses_per_liter"
@@ -80,6 +84,7 @@ CONF_NO_FLOW_SAFETY_TIMEOUT = "no_flow_safety_timeout"
 CONF_DRY_RUN_TIMEOUT = "dry_run_timeout"
 CONF_INTERLOCK_DELAY = "interlock_delay"
 CONF_PUMP_UNBLOCK_AT = "pump_unblock_at"
+CONF_WIFI_REBOOT_TIMEOUT = "wifi_reboot_timeout"
 CONF_STATUS_LED_RED = "status_led_red"
 CONF_STATUS_LED_GREEN = "status_led_green"
 CONF_PRESSURE_LED = "pressure_led"
@@ -233,9 +238,7 @@ SprinklifyControllerItemBaseSchema = cv.Schema(
 
 
 # Number schema helper — unit/min/max/step defined per parameter
-def sprinklify_number_schema(
-    unit, min_val, max_val, step, initial=None, validator=cv.positive_float
-):
+def sprinklify_number_schema(unit, min_val, max_val, step, validator=cv.positive_float):
     return number.number_schema(
         SprinklifyNumber, entity_category=ENTITY_CATEGORY_CONFIG
     ).extend(
@@ -245,21 +248,22 @@ def sprinklify_number_schema(
             cv.Optional(CONF_MIN_VALUE, default=min_val): validator,
             cv.Optional(CONF_MAX_VALUE, default=max_val): validator,
             cv.Optional(CONF_STEP, default=step): validator,
-            cv.Optional(CONF_INITIAL_VALUE, default=initial or min_val): validator,
         }
     )
 
 
 def validate_config(config):
-    if config[CONF_PUMP_START_PRESSURE] <= config[CONF_EMPTY_PRESSURE]:
-        raise cv.Invalid(
-            f"{CONF_PUMP_START_PRESSURE} must be greater than {CONF_EMPTY_PRESSURE}"
-        )
     if config[CONF_PUMP_START_PRESSURE] >= config[CONF_MAX_PRESSURE]:
         raise cv.Invalid(
             f"{CONF_PUMP_START_PRESSURE} must be less than {CONF_MAX_PRESSURE}"
         )
     return config
+
+
+def validate_wifi_reboot_timeout(value: core.TimePeriod) -> core.TimePeriod:
+    if value.total_milliseconds and value < core.TimePeriod(minutes=5):
+        raise cv.Invalid("Must be 0s (disabled) or at least 5min")
+    return value
 
 
 def validate_pump_config(pump_config):
@@ -324,7 +328,6 @@ PUMP_SCHEMA = cv.All(
                 min_val=30,
                 max_val=240,
                 step=10,
-                initial=120,
                 validator=cv.positive_int,
             ),
             cv.Optional(CONF_AUTO_RESET_WAIT_TIME_NUMBER): sprinklify_number_schema(
@@ -332,7 +335,6 @@ PUMP_SCHEMA = cv.All(
                 min_val=3,
                 max_val=48,
                 step=1,
-                initial=24,
                 validator=cv.positive_int,
             ),
             # Pump statistics
@@ -378,9 +380,6 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_PRESSURE_LED): cv.use_id(output.BinaryOutput),
             cv.Optional(CONF_FLOW_LED): cv.use_id(output.BinaryOutput),
             cv.Optional(CONF_MASTER_TRIGGER): cv.use_id(binary_sensor.BinarySensor),
-            cv.Optional(CONF_EMPTY_PRESSURE, default=0.1): cv.All(
-                cv.pressure, cv.Range(min=0.0, max=1.0)
-            ),
             cv.Optional(CONF_PUMP_START_PRESSURE, default=2.5): cv.All(
                 cv.pressure, cv.Range(min=1.0, max=4.0)
             ),
@@ -411,12 +410,16 @@ CONFIG_SCHEMA = cv.All(
                     max=core.TimePeriod(seconds=10),
                 ),
             ),
+            cv.Optional(CONF_WIFI_REBOOT_TIMEOUT, default="0s"): cv.All(
+                cv.positive_time_period_milliseconds,
+                cv.Range(max=core.TimePeriod(hours=24)),
+                validate_wifi_reboot_timeout,
+            ),
             cv.Optional(CONF_PUMP_START_PRESSURE_NUMBER): sprinklify_number_schema(
                 "bar",
                 min_val=1.0,
                 max_val=4.0,
                 step=0.1,
-                initial=2.5,
                 validator=cv.positive_float,
             ),
             cv.Optional(CONF_MAX_PRESSURE_NUMBER): sprinklify_number_schema(
@@ -424,7 +427,6 @@ CONFIG_SCHEMA = cv.All(
                 min_val=4.5,
                 max_val=10.0,
                 step=0.1,
-                initial=6.0,
                 validator=cv.positive_float,
             ),
             cv.Required(CONF_PUMPS): cv.All(
@@ -437,23 +439,39 @@ CONFIG_SCHEMA = cv.All(
 )
 
 
+def _final_validate(config: ConfigType) -> None:
+    if not config[CONF_WIFI_REBOOT_TIMEOUT].total_milliseconds:
+        return
+    full_config = fv.full_config.get()
+    if CONF_WIFI not in full_config:
+        raise cv.Invalid(
+            f"{CONF_WIFI_REBOOT_TIMEOUT} requires the {CONF_WIFI} component",
+            path=[CONF_WIFI_REBOOT_TIMEOUT],
+        )
+    # These timers ignore the controller state and could reboot while a pump is running
+    for component in (CONF_WIFI, CONF_API):
+        timeout = full_config.get(component, {}).get(CONF_REBOOT_TIMEOUT)
+        if timeout is not None and timeout.total_milliseconds:
+            raise cv.Invalid(
+                f"{CONF_WIFI_REBOOT_TIMEOUT} requires '{CONF_REBOOT_TIMEOUT}: 0s' "
+                f"under '{component}:'",
+                path=[CONF_WIFI_REBOOT_TIMEOUT],
+            )
+
+
+FINAL_VALIDATE_SCHEMA = _final_validate
+
+
 # ---------------------------------------------------------------------------
 # Codegen helpers
 # ---------------------------------------------------------------------------
-async def new_sprinklify_number(conf, hub_id, initial_value_override=None):
+async def new_sprinklify_number(conf, hub_id, initial_value):
     """
     Creates and wires a SprinklifyNumber entity.
 
-    initial_value_override: when supplied, overrides the schema's own
-    CONF_INITIAL_VALUE. Used for per-pump numbers where the compile-time
-    default comes from the pump's time-period config (converted to the
-    number's unit) rather than the number schema's own default.
+    initial_value: start value used when nothing has been saved. Comes from
+    the matching static setting, converted to the number's unit.
     """
-    initial = (
-        initial_value_override
-        if initial_value_override is not None
-        else conf[CONF_INITIAL_VALUE]
-    )
     num = await number.new_number(
         conf,
         min_value=conf[CONF_MIN_VALUE],
@@ -462,7 +480,8 @@ async def new_sprinklify_number(conf, hub_id, initial_value_override=None):
     )
     await cg.register_component(num, conf)
     await cg.register_parented(num, hub_id)
-    cg.add(num.set_initial_value(initial))
+    cg.add(num.set_initial_value(initial_value))
+    cg.add(num.set_restore_value(conf[CONF_RESTORE_VALUE]))
     return num
 
 
@@ -544,7 +563,6 @@ async def to_code(config):
         )
 
     # Various settings
-    cg.add(var.set_empty_pressure(config[CONF_EMPTY_PRESSURE]))
     cg.add(var.set_pump_start_pressure(config[CONF_PUMP_START_PRESSURE]))
     cg.add(var.set_max_pressure(config[CONF_MAX_PRESSURE]))
     cg.add(var.set_min_flow(config[CONF_MIN_FLOW_THRESHOLD]))
@@ -555,22 +573,27 @@ async def to_code(config):
     )
     cg.add(var.set_dry_run_timeout(config[CONF_DRY_RUN_TIMEOUT].total_milliseconds))
     cg.add(var.set_interlock_delay(config[CONF_INTERLOCK_DELAY].total_milliseconds))
-    if CONF_PUMP_UNBLOCK_AT in config:
-        unblock_at = config[CONF_PUMP_UNBLOCK_AT]
-        cg.add(
-            var.set_unblock_time(
-                unblock_at[CONF_HOUR], unblock_at[CONF_MINUTE], unblock_at[CONF_SECOND]
-            )
+    if wifi_reboot_timeout := config[CONF_WIFI_REBOOT_TIMEOUT].total_milliseconds:
+        cg.add(var.set_wifi_reboot_timeout(wifi_reboot_timeout))
+    unblock_at = config[CONF_PUMP_UNBLOCK_AT]
+    cg.add(
+        var.set_unblock_time(
+            unblock_at[CONF_HOUR], unblock_at[CONF_MINUTE], unblock_at[CONF_SECOND]
         )
+    )
     if CONF_PUMP_START_PRESSURE_NUMBER in config:
         num = await new_sprinklify_number(
-            config[CONF_PUMP_START_PRESSURE_NUMBER], config[CONF_ID]
+            config[CONF_PUMP_START_PRESSURE_NUMBER],
+            config[CONF_ID],
+            initial_value=config[CONF_PUMP_START_PRESSURE],
         )
         cg.add(var.set_pump_start_pressure_number(num))
 
     if CONF_MAX_PRESSURE_NUMBER in config:
         num = await new_sprinklify_number(
-            config[CONF_MAX_PRESSURE_NUMBER], config[CONF_ID]
+            config[CONF_MAX_PRESSURE_NUMBER],
+            config[CONF_ID],
+            initial_value=config[CONF_MAX_PRESSURE],
         )
         cg.add(var.set_max_pressure_number(num))
 
@@ -642,7 +665,7 @@ async def to_code(config):
             cg.add(var.set_pump_total_runtime_sensor(i, stat))
 
         # Per-pump Number entities.
-        # initial_value_override converts the compile-time time-period value
+        # initial_value converts the compile-time time-period value
         # (milliseconds) to the number's native unit so first-boot behaviour
         # matches what the user declared in the static config.
         if CONF_MAX_RUNTIME_NUMBER in pump_conf:
@@ -650,7 +673,7 @@ async def to_code(config):
             num = await new_sprinklify_number(
                 pump_conf[CONF_MAX_RUNTIME_NUMBER],
                 config[CONF_ID],
-                initial_value_override=initial_min,
+                initial_value=initial_min,
             )
             cg.add(var.set_pump_max_runtime_number(i, num))
 
@@ -661,10 +684,10 @@ async def to_code(config):
                     / 3_600_000.0
                 )
             else:
-                initial_h = 24  # matches number schema initial default
+                initial_h = 24  # auto-reset is off in the static config
             num = await new_sprinklify_number(
                 pump_conf[CONF_AUTO_RESET_WAIT_TIME_NUMBER],
                 config[CONF_ID],
-                initial_value_override=initial_h,
+                initial_value=initial_h,
             )
             cg.add(var.set_pump_auto_reset_wait_time_number(i, num))

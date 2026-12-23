@@ -106,10 +106,10 @@ class SprinklifyController : public Component {
   void set_min_flow(float flow) { this->min_flow_ = flow; }
   void set_no_flow_safety_timeout(uint32_t timeout_ms) { this->no_flow_safety_timeout_ms_ = timeout_ms; }
   void set_dry_run_timeout(uint32_t timeout_ms) { this->dry_run_timeout_ms_ = timeout_ms; }
-  void set_empty_pressure(float press) { this->empty_pressure_ = press; }
   void set_max_pressure(float press) { this->max_pressure_ = press; }
   void set_pump_start_pressure(float press) { this->pump_start_pressure_ = press; }
   void set_interlock_delay(uint32_t delay_ms) { this->interlock_delay_ms_ = delay_ms; }
+  void set_wifi_reboot_timeout(uint32_t timeout_ms) { this->wifi_reboot_timeout_ms_ = timeout_ms; }
   void set_status_led_red_output(output::BinaryOutput *led_output) { this->status_led_red_.set_output(led_output); }
   void set_status_led_green_output(output::BinaryOutput *led_output) { this->status_led_green_.set_output(led_output); }
   void set_pressure_led_output(output::BinaryOutput *led_output) { this->pressure_led_.set_output(led_output); }
@@ -274,6 +274,19 @@ class SprinklifyController : public Component {
   // --- Internal callbacks ---
   void led_tick_callback_();
 
+  /// @brief Starts the HSM once the sensors have valid readings. Called repeatedly until it succeeds.
+  void try_start_();
+
+  /// @brief Requests the unblock routine every 24 hours while the wall clock is not set.
+  /// @param timestamp Seconds since power-on. On ESP32 this keeps counting across software reboots.
+  void check_unblock_without_clock_(time_t timestamp);
+
+  /// @brief True when a reboot would neither interrupt a pump nor lose a fault.
+  bool is_safe_to_reboot_() const;
+
+  /// @brief Lets the WiFi component reboot the device only while is_safe_to_reboot_() holds.
+  void update_wifi_reboot_();
+
   void publish_controller_state_();
 
   // State machine and state handlers
@@ -300,6 +313,12 @@ class SprinklifyController : public Component {
   uint8_t unblock_minute_{0};
   uint8_t unblock_second_{0};
   uint16_t unblock_scheduled_event_{INVALID_EVENT_ID};
+  bool unblock_pending_{false};  // Requested, but the routine has not started yet
+  int32_t unblock_day_{-1};      // Days since power-on at the last check without a clock; -1 = not checked yet
+
+  // Reboot on WiFi loss
+  uint32_t wifi_reboot_timeout_ms_{0};  // 0 = disabled
+  bool reboot_safe_{false};
 
   // RTC management
   time::RealTimeClock *time_id_{nullptr};
@@ -346,7 +365,6 @@ class SprinklifyController : public Component {
   // Latest sensor readings and derived values
   float pressure_{NAN};
   float flow_{NAN};
-  float empty_pressure_{0.0f};
   float pump_start_pressure_{0.0f};
   float max_pressure_{0.0f};
   float min_flow_{0.0f};

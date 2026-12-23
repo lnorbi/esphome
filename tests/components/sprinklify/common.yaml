@@ -173,17 +173,16 @@ sprinklify:
 
   # --- Other HW ---
   master_trigger: master_trigger_input
-  status_led_green: status_led_green_out
-  status_led_red: status_led_red_out
-  pressure_led: pressure_led_out
-  flow_led: flow_led_out
+  status_led_green: status_led_green
+  status_led_red: status_led_red
+  pressure_led: pressure_led
+  flow_led: flow_led
 
   # --- Reporting ---
   state_text_sensor:
     name: "Controller State"
 
   # --- System operating parameters ---
-  empty_pressure: 0.3bar        # pressure when system is empty (for better flow decisions at low pressure)
   pump_start_pressure: 2bar
   max_pressure: 5bar
   min_flow_threshold: 10l/min
@@ -195,6 +194,7 @@ sprinklify:
 
   interlock_delay: 2s           # Delay between relay transitions
   pump_unblock_at: '01:00'      # Daily anti-jam cycle time
+  wifi_reboot_timeout: 30min    # Reboot after this long without WiFi, only while no pump is running
 
   pumps:
     - relay: pump1_relay

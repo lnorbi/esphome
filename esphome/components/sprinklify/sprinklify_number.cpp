@@ -9,9 +9,10 @@ ESPHOME_LOG_TAG(TAG, "sprinklify.number");
 void SprinklifyNumber::setup() {
   float value;
 
-  this->pref_ = this->make_entity_preference<float>();
+  if (this->restore_value_)
+    this->pref_ = this->make_entity_preference<float>();
 
-  if (this->pref_.load(&value)) {
+  if (this->restore_value_ && this->pref_.load(&value)) {
     // Persisted value found — use it.
     ESP_LOGD(TAG, "'%s': Restored value %.3f", LOG_STR_ARG(this->get_log_name()), value);
   } else if (!std::isnan(this->initial_value_)) {
@@ -30,11 +31,16 @@ void SprinklifyNumber::setup() {
 
 void SprinklifyNumber::dump_config() {
   LOG_NUMBER("", "Sprinklify Number", this);
-  ESP_LOGCONFIG(TAG, "  Initial value: %.3f", this->initial_value_);
+  ESP_LOGCONFIG(TAG,
+                "  Initial value: %.3f\n"
+                "  Restore value: %s",
+                this->initial_value_, YESNO(this->restore_value_));
 }
 
 void SprinklifyNumber::control(float value) {
   this->publish_state(value);
+  if (!this->restore_value_)
+    return;
   this->pref_.save(&value);
   ESP_LOGD(TAG, "'%s': Saved value %.3f", LOG_STR_ARG(this->get_log_name()), value);
 }

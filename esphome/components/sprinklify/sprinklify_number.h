@@ -14,7 +14,7 @@ namespace sprinklify {
 class SprinklifyController;
 
 /// @brief A self-contained number entity that persists its value to NVS
-/// using make_entity_preference<float>() — the same mechanism used by
+/// (unless restore_value is false) using make_entity_preference<float>() — the same mechanism used by
 /// ESPHome built-in number platforms.
 ///
 /// Persistence is fully owned by this class. The hub is not involved
@@ -25,13 +25,16 @@ class SprinklifyController;
 ///   setup()   — restores from NVS, or falls back to initial_value_,
 ///               or falls back to min_value. Publishes the resolved value.
 ///   control() — called by HA / frontend when the user sets a new value.
-///               Publishes and saves to NVS immediately.
+///               Publishes it, and saves it to NVS if restore_value is true.
 class SprinklifyNumber : public Component, public number::Number, public Parented<SprinklifyController> {
  public:
   /// @brief Sets the initial value used when no persisted value exists.
   /// Should be set from codegen to the YAML compile-time default,
   /// so that first-boot behaviour matches the user's stated intent.
   void set_initial_value(float v) { initial_value_ = v; }
+
+  /// @brief When false, changes are not saved and every boot starts from the initial value.
+  void set_restore_value(bool restore_value) { this->restore_value_ = restore_value; }
 
   // --- ESPHome lifecycle ---
 
@@ -54,6 +57,7 @@ class SprinklifyNumber : public Component, public number::Number, public Parente
  private:
   ESPPreferenceObject pref_;
   float initial_value_{NAN};
+  bool restore_value_{true};
 };
 
 }  // namespace sprinklify
