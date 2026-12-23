@@ -93,11 +93,14 @@ sensor:
   # Sprinklify's 1-second tick re-evaluates pressure on every cycle.
   # A longer interval means stale readings at decision points.
   - platform: adc
-    id: pressure_raw      # no name — anonymous, HA never sees raw volts
+    id: pressure_raw        # no name - anonymous, HA never sees raw volts
+    # name: "ADC raw volts"   # debug only - remove on production
     pin: ${PRESSURE_SENSOR_GPIO}
-    update_interval: 1s   # !! DO NOT increase beyond 1s !!
-    filters:
-      - multiply: 3.3     # raw [0..1] → volts [0..3.3V] pressure sensor handles OpAmp + calibration
+    attenuation: 0db        # Opamp output is below 1.1V - theoretical max of ADC range at 0db
+    update_interval: 250ms  # Measure frequency: 4 Hz
+    samples: 8
+    sampling_mode: avg
+    accuracy_decimals: 4
 
   # --- Flow measurement (PulseMeter) ---
   # !! CRITICAL: keep update_interval at 1s !!
@@ -112,6 +115,18 @@ sensor:
       id: flow_total
       device_class: water
       unit_of_measurement: "L"
+
+binary_sensor:
+  # Master trigger - 24V input connection from irrigation controller
+  - platform: gpio
+    id: master_trigger_input
+    name: "Master Trigger"
+    pin:
+      number: ${MASTER_TRIGGER_GPIO}
+      mode:
+        input: true
+        # pullup: true
+      inverted: true    # adjust after testing
 
 sprinklify:
   id: sprinklify_controller
@@ -130,33 +145,56 @@ sprinklify:
       p_max: 10.0bar              # sensor full scale in bar
       opamp_output_at_5v: 1.035V  # measure once per board revision
 
+    # Tune stable_threshold to your sensor's noise floor.
+    # Default 0.05 bar/s is suitable for most installations.
+    filters:                      # HA publishing filters to reduce clutter
+      - throttle: 2s              # Minimum reporting time 2s and ...
+      - delta: 0.05               # ... only if there's a meaningful change
+    ema_alpha: 0.25               # EMA smoothing (lower = more aggressive, range 0.05-0.5)
+    slope_window_size: 4          # samples for windowed slope (4 x 250 ms = 1 s window)
+    stable_threshold: 0.05        # bar/s - entry threshold for RISING/FALLING
+    direction_hysteresis: 0.015   # bar/s - exit band narrowing (prevents chatter at boundary)
+    debounce_enter_count: 3       # count required to enter a direction (3=750ms)
+    debounce_exit_count: 2        # count required to exit a direction (2=500ms)
+
     # Optional diagnostic sensors — useful for commissioning and monitoring
     slope_sensor:
       name: "Pressure Slope"      # bar/s — how fast pressure is changing
+      accuracy_decimals: 1        # 0.1 bar/s is enough...
     direction_sensor:
       name: "Pressure Direction"  # rising / stable / falling
-
-    # Tune stable_threshold to your sensor's noise floor.
-    # Default 0.05 bar/s is suitable for most installations.
-    stable_threshold: 0.05
 
   # --- Flow sensor ---
   flow_sensor:
     name: "Water Flow"
     flow_input: flow_rate
     total_input: flow_total
-    pulses_per_liter: 360
+    pulses_per_liter: 60
+
+  # --- Other HW ---
+  master_trigger: master_trigger_input
+  status_led_green: status_led_green_out
+  status_led_red: status_led_red_out
+  pressure_led: pressure_led_out
+  flow_led: flow_led_out
+
+  # --- Reporting ---
+  state_text_sensor:
+    name: "Controller State"
 
   # --- System operating parameters ---
   empty_pressure: 0.3bar        # pressure when system is empty (for better flow decisions at low pressure)
   pump_start_pressure: 2bar
   max_pressure: 5bar
-  min_flow_threshold: 10
+  min_flow_threshold: 10l/min
   no_flow_safety_timeout: 60s   # absolute maximum time we allow to run a pump without flow
-  dry_run_timeout: 5s           # maximum time we allow a pump to run in a confirmed dry-run condition
+  dry_run_timeout: 8s           # maximum time we allow a pump to run in a confirmed dry-run condition
   pump_start_pressure_number:
     name: "Pump Start Pressure"
     restore_value: true
+
+  interlock_delay: 2s           # Delay between relay transitions
+  pump_unblock_at: '01:00'      # Daily anti-jam cycle time
 
   pumps:
     - relay: pump1_relay
@@ -169,7 +207,7 @@ sprinklify:
       auto_reset_wait_time_number:
         name: "Pump 1 Auto-Reset Wait"
         restore_value: true
-      state_sensor:
+      state_text_sensor:
         name: "Pump 1 Status"
       reset_button:
         name: "Reset Pump 1"
@@ -188,7 +226,7 @@ sprinklify:
       auto_reset_wait_time_number:
         name: "Pump 2 Auto-Reset Wait"
         restore_value: true
-      state_sensor:
+      state_text_sensor:
         name: "Pump 2 Status"
       reset_button:
         name: "Reset Pump 2"
@@ -207,7 +245,7 @@ sprinklify:
       auto_reset_wait_time_number:
         name: "Pump 3 Auto-Reset Wait"
         restore_value: true
-      state_sensor:
+      state_text_sensor:
         name: "Pump 3 Status"
       reset_button:
         name: "Reset Pump 3"
@@ -215,11 +253,6 @@ sprinklify:
         name: "Pump 3 Total Volume"
       total_runtime_sensor:
         name: "Pump 3 Total Runtime"
-
-  # --- Inter-pump delay ---
-  # Safety delay between de-energising one pump and energising the next.
-  interlock_delay: 2s
-  pump_unblock_at: "03:00"  # Optional daily unblock cycle to prevent pump seizure. Set to null to disable.
 
 # ---------------------------------------------------------------------------
 # Mode switches — declared via the Sprinklify switch sub-platform.
